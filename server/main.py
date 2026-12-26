@@ -5,11 +5,11 @@ from fastapi.responses import Response
 from model import tokenization, classification
 from agent import agent_response
 from whisper_stt import StreamingWhisperSession
-
+import httpx
 app = FastAPI()
 agent_responses = {}
 
-
+cl=0
 @app.get("/")
 def home():
     return {"message": "this is home page"}
@@ -24,7 +24,6 @@ async def stt(websocket: WebSocket):
         overlap_seconds=1.0,
     )
     call_id = "unknown"
-
     try:
         while True:
             message = await websocket.receive()
@@ -42,12 +41,28 @@ async def stt(websocket: WebSocket):
                 elif msg_type == "end":
                     delta = await asyncio.to_thread(session.flush)
                     if delta:
+                        
                         await websocket.send_text(json.dumps({
                             "type": "transcript",
                             "call_id": call_id,
                             "text": delta,
                             "full_text": session.full_text,
                         }))
+                    agent_responses[call_id]+=session.full_text
+                    if cl!=1:
+                        async with httpx.AsyncClient() as client:
+                            response = await client.post(
+                            "http://localhost:8000/decoder_classifier",
+                            json={"text":session.full_text,"call_id":call_id},
+                            )
+                            response.raise_for_status()
+                    else:
+                        async with httpx.AsyncClient() as client:
+                            response = await client.post(
+                                "http://localhost:8000/agent_response",
+                                json={"call_id":call_id},
+                            )
+                            response.raise_for_status()
                     break
 
             elif "bytes" in message and message["bytes"] is not None:
@@ -59,33 +74,28 @@ async def stt(websocket: WebSocket):
                         "text": delta,
                         "full_text": session.full_text,
                     }))
+                
     except WebSocketDisconnect:
         pass
     finally:
         session.clear()
-@app.get("/decoder_classifier")
-def decoder(text: str):
-    enc=tokenization(text)
+@app.post("/decoder_classifier")
+async def decoder(payload: dict):
+    enc=tokenization(payload["text"])
+    global cl
     cl=classification(enc)
     if int(cl)==1:
-        return {"class":"scam"}
+        async with httpx.AsyncClient() as client:
+            response = await client.post("http://localhost:8000/agent_response",json={"call_id": payload["call_id"]})
+            response.raise_for_status()
     else:
         return {"class":"normal"}
-@app.get("/tts")
-def tts(text: str):
-    pass
-    return Response(content=audio, media_type="audio/wav")
 
 @app.post("/agent_response")
-def res(text: str,call_id: int):
-    if call_id in agent_responses.keys():
-        text+=agent_responses[call_id]
-        agent_responses[call_id]=text
-    else:
-        agent_responses[call_id]=text
-    res=agent_response(text)
-    text+=res
-    agent_responses[call_id]=text
+async def res(payload: dict):
+    res=agent_response(agent_responses[payload["call_id"]])
+    print(res)
+    agent_responses[payload["call_id"]]+=res
     return {"response":res}
 @app.get("/endcall")
 def end_call(call_id):
