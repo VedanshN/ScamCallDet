@@ -1,6 +1,25 @@
 # Configuration Reference
 
-All settings are loaded from environment variables by `ServerConfig` in `server/config.py`.
+## Active Settings (`server/whisper_stt.py`, `model.py`, `agent.py`)
+
+The active `faster-whisper` loader in `server/whisper_stt.py` reads these environment variables directly:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WHISPER_MODEL` | `base.en` | `faster-whisper` model name or local path (e.g., `tiny.en`, `base.en`, `small`, `distil-large-v3`, `large-v3-turbo`). |
+| `WHISPER_DEVICE` | `auto` | Execution device: `cuda`, `cpu`, or `auto`. |
+| `WHISPER_COMPUTE_TYPE` | `int8` | CTranslate2 quantization: `int8` (CPU/low VRAM), `int8_float16` (balanced GPU), `float16` (GPU accuracy/speed). |
+| `WHISPER_LANGUAGE` | `en` | ISO language code passed to `faster-whisper`. Set empty (`""`) for auto-detection. |
+| `WHISPER_BEAM_SIZE` | `1` | Beam search width for decoding (`>= 1`; `1` is fastest greedy decoding). |
+
+Other active runtime settings (currently hardcoded in code):
+- **`StreamingWhisperSession` (`server/main.py`):** `sample_rate=16000`, `window_seconds=4.0`, `overlap_seconds=1.0`, `max_rolling_chars=4000`.
+- **GPT-2 Classifier (`server/model.py`):** loads `gpt2-medium` tokenizer, `openai-community/gpt2` base architecture (`num_labels=2`), and local `scam_detection.pth` relative to the working directory (run `uvicorn` from `server/`).
+- **ScamGuard Agent (`server/agent.py`):** uses local Ollama model `gemma3:1b` (`ollama pull gemma3:1b`).
+
+## Reference Settings (`server/config.py` — unwired)
+
+These environment variables are read by `ServerConfig` in `server/config.py` (used by the unwired reference `pipeline.py` / `asr.py` modules, not currently read by `server/main.py`):
 
 | Variable | Default | Description |
 | --- | --- | --- |

@@ -1,5 +1,7 @@
 # Deployment & Operations
 
+> **Note:** The Dockerfiles (`server/Dockerfile`, `server/Dockerfile.gpu`) and `server/docker-compose.yml` in this repo currently target the earlier `server.main:app` `/v1/stream` layout (`config.py`, `asr.py`, `pipeline.py`). To containerize the active `server/main.py`, add `torch`, `transformers`, `pandas`, and `ollama` to `server/requirements.txt`, include `scam_detection.pth` in the image, run `uvicorn main:app` with `WORKDIR /app/server`, and point to a running Ollama host with `gemma3:1b` pulled.
+
 ## Containerization (Example `Dockerfile`)
 
 ### CPU image

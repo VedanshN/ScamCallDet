@@ -1,6 +1,95 @@
 # API & WebSocket Protocol
 
-## HTTP Endpoints
+> **Active vs. reference spec:** The endpoints in **Active Endpoints (`server/main.py`)** reflect what the server currently runs. The `WSS /v1/stream`, `/healthz`, and `/metrics` spec at the bottom is the earlier reference protocol targeted by the Android `ScamStreamClient` and is **not** currently wired into `server/main.py`.
+
+---
+
+## Active Endpoints (`server/main.py`)
+
+### `GET /`
+Simple liveness endpoint.
+
+**Response `200 OK`:**
+```json
+{
+  "message": "this is home page"
+}
+```
+
+### `WS /stt` (Live `faster-whisper` Transcription)
+Streams 16 kHz mono signed 16-bit little-endian PCM (`pcm_s16le`) through `StreamingWhisperSession` (`server/whisper_stt.py`: 4.0 s window, 1.0 s overlap, Silero VAD, word-overlap deduplication).
+
+#### Client → Server Messages
+- **Session Start (optional JSON text frame):**
+  ```json
+  { "type": "start", "call_id": "550e8400-e29b-41d4-a716-446655440000" }
+  ```
+- **Audio Data (binary frame):** raw 16 kHz mono `pcm_s16le` bytes. Trailing odd bytes are trimmed safely before decoding.
+- **Session End (JSON text frame):**
+  ```json
+  { "type": "end" }
+  ```
+  Flushes any remaining buffered PCM, sends a final transcript event if non-empty, and closes the loop.
+
+#### Server → Client Messages
+Emitted as JSON text frames whenever a window (or final flush) yields new non-overlapping words:
+```json
+{
+  "type": "transcript",
+  "call_id": "550e8400-e29b-41d4-a716-446655440000",
+  "text": "please read me the one time code",
+  "full_text": "hello sir please read me the one time code"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `type` | `"transcript"` | Event type. |
+| `call_id` | `string` | Call ID from `start` message, or `"unknown"` if omitted. |
+| `text` | `string` | Deduplicated transcript **delta** from the latest window. |
+| `full_text` | `string` | Rolling transcript (capped at `4000` characters). |
+
+> Buffered PCM audio is cleared from memory in the `finally` block on close or abrupt disconnect. Auth (`SCAM_API_TOKEN`), `MAX_FRAME_BYTES`, and `MAX_CALL_SECONDS` are not yet enforced on `/stt`.
+
+### `GET /decoder_classifier`
+Classifies text using the local GPT-2 sequence classifier (`server/model.py` + `scam_detection.pth`).
+
+- **Query param:** `text` (`string`)
+- **Response `200 OK`:**
+  ```json
+  { "class": "scam" }
+  ```
+  or
+  ```json
+  { "class": "normal" }
+  ```
+
+### `POST /agent_response`
+Appends `text` to the in-memory conversation history for `call_id`, calls the local ScamGuard agent (`server/agent.py` via Ollama `gemma3:1b`), appends the generated response to the history, and returns it.
+
+- **Query params:** `text` (`string`), `call_id` (`int`)
+- **Response `200 OK`:**
+  ```json
+  { "response": "## CALL ANALYSIS\n..." }
+  ```
+
+### `GET /endcall`
+Clears the stored in-memory agent conversation history for `call_id`.
+
+- **Query param:** `call_id`
+- **Response `200 OK`:**
+  ```json
+  { "status": "ok" }
+  ```
+
+### `GET /tts` *(unimplemented stub)*
+Currently contains `pass` and references an undefined `audio` variable. Do not call in production until implemented.
+
+---
+
+## Reference Protocol (Unwired / Target for `ScamStreamClient`)
+
+The following endpoints belong to the earlier `pipeline.py` / `config.py` / `asr.py` scaffold and are kept as the target protocol spec for reunifying the Android `ScamStreamClient` with the backend.
 
 ### `GET /healthz`
 Returns basic liveness and loaded model metadata.

@@ -10,35 +10,45 @@ Instead of running heavy speech-to-text on the phone or waiting for call recordi
 Android Client (Java)
   AudioRecord (44.1 kHz, 16-bit PCM)
     ├─► [Optional] AAC / WAV local recording (existing path)
-    └─► Non-blocking PcmRingBuffer ─► Resampler (16 kHz mono PCM) ─► WSS /v1/stream
+    └─► Non-blocking PcmRingBuffer ─► Resampler (16 kHz mono PCM) ─► WebSocket (WS/WSS)
                                                                           │
-Local Backend Server (Python / FastAPI)                                   ▼
-  In-memory per-call buffer ─► Silero VAD + sliding window ─► faster-whisper (local)
-                                                                          │
-  JSON score / alert events ◄─ AlertHysteresis ◄─ ScamDetector ◄─ TranscriptAggregator
+Local Backend Server (Python / FastAPI — server/main.py)                  ▼
+  ├─► WS /stt                ─► StreamingWhisperSession (server/whisper_stt.py)
+  │                             In-memory 4 s window / 1 s overlap + Silero VAD
+  │                             + faster-whisper (local CTranslate2)
+  │                             ─► JSON { type: "transcript", text, full_text }
+  ├─► GET /decoder_classifier ─► GPT-2 classifier (server/model.py + scam_detection.pth)
+  │                             ─► { class: "scam" | "normal" }
+  ├─► POST /agent_response   ─► ScamGuard agent (server/agent.py via Ollama gemma3:1b)
+  │                             ─► structured risk analysis & safety guidance
+  └─► GET /endcall           ─► clears per-call agent history
 ```
 
 - **Low latency & non-blocking:** `AudioRecord` never stalls on network I/O or inference.
 - **Privacy-first:** Call audio is processed strictly in memory on your server and wiped on disconnect (zero disk retention by default).
-- **No external ASR APIs:** `faster-whisper` runs locally on CPU or NVIDIA GPU via Docker or Python.
+- **No external ASR or LLM APIs:** `faster-whisper` runs locally on CPU or NVIDIA GPU, the GPT-2 classifier loads `scam_detection.pth` locally, and the ScamGuard agent runs locally via Ollama (`gemma3:1b`).
 
 ## Quickstart: Local Server
 
+Start the FastAPI server from `server/` (because `server/main.py` uses sibling imports and `server/model.py` loads `scam_detection.pth` relative to the working directory):
+
 ```bash
-cp server/.env.example server/.env
+cd server
+pip install -r requirements.txt
+# Additional packages required by model.py and agent.py (not yet pinned in requirements.txt):
+# pip install torch transformers pandas ollama
+# Ensure Ollama is running with `ollama pull gemma3:1b`
 
-# Run on CPU
-docker compose -f server/docker-compose.yml --profile cpu up --build
-
-# Or run on NVIDIA GPU
-docker compose -f server/docker-compose.yml --profile gpu up --build
+uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-Run server unit tests without Docker:
+Run server unit tests:
 
 ```bash
 python -m unittest discover -s server/tests -v
 ```
+
+> **Note:** `server/docker-compose.yml` and `server/Dockerfile*` target the earlier `server.main:app` `/v1/stream` layout (`config.py`, `asr.py`, `pipeline.py`). See [server/docs/DEPLOYMENT.md](server/docs/DEPLOYMENT.md) before using Docker Compose.
 
 For full local setup, API schemas, configuration, and custom model integration, see **[server/README.md](server/README.md)**.
 
@@ -55,8 +65,11 @@ For full local setup, API schemas, configuration, and custom model integration, 
 
 ## Status & Known Notes
 
-- **Implemented:** Android `stream/` client (`PcmRingBuffer`, `Resampler`, `ScamEvent`, `AlertPolicy`, `ScamStreamClient`), non-blocking PCM tee in `RecordingThreadAac` / `RecordingThreadWav`, recorder bug fixes, `RecorderService` high-priority alert channel + `PendingIntent.FLAG_IMMUTABLE`, `AndroidManifest.xml` transport/foreground-service hardening, and the FastAPI + local `faster-whisper` Dockerized backend (`5/5` server unit tests passing).
-- **Remaining:** Plug in your trained `ScamDetector` model in `server/pipeline.py`, add UI toggles + user consent disclosure in `preferences.xml`, and complete the Gradle 8 / AGP 8 / SDK 35+ / JDK 17 upgrade (removing deprecated `jcenter()` and Fabric dependencies).
+- **Implemented:**
+  - Android `stream/` client (`PcmRingBuffer`, `Resampler`, `ScamEvent`, `AlertPolicy`, `ScamStreamClient`), non-blocking PCM tee in `RecordingThreadAac` / `RecordingThreadWav`, recorder bug fixes, `RecorderService` high-priority alert channel + `PendingIntent.FLAG_IMMUTABLE`, and `AndroidManifest.xml` transport/foreground-service hardening.
+  - FastAPI backend (`server/main.py`) with local `faster-whisper` live streaming on `WS /stt` (`server/whisper_stt.py`), GPT-2 scam classification on `GET /decoder_classifier` (`server/model.py` + `server/scam_detection.pth`), and the Ollama `gemma3:1b` ScamGuard investigation agent on `POST /agent_response` (`server/agent.py`).
+  - Reference/unwired streaming pipeline modules (`server/config.py`, `server/asr.py`, `server/pipeline.py`) and unit tests in `server/tests/` (`test_whisper_stt.py`, `test_pipeline.py`).
+- **Remaining:** Align the Android `ScamStreamClient` endpoint (`WSS /v1/stream`) with `WS /stt` (or merge `/stt`, `/decoder_classifier`, and `/agent_response` into a single hardened streaming route with auth and limits), implement `GET /tts`, pin `torch`/`transformers`/`pandas`/`ollama` in `server/requirements.txt`, update Dockerfiles for the current `server/` entry point, add UI toggles + user consent disclosure in `preferences.xml`, and complete the Gradle 8 / AGP 8 / SDK 35+ / JDK 17 upgrade.
 - **Android call-audio limitation:** `CAPTURE_AUDIO_OUTPUT` is privileged; on Android 10+ unrooted devices, validate microphone/speakerphone capture paths on target hardware.
 - **Consent & compliance:** Always obtain required user consent before recording or streaming call audio to a server.
 

@@ -1,6 +1,23 @@
-# Integrating Your Custom Scam Detection Model
+# Integrating & Extending Scam Detection Models
 
-The server ships with `KeywordBaselineDetector` as a working placeholder. Replace it by subclassing `ScamDetector` in `server/pipeline.py` (or a new module under `server/`).
+## Active Models (Wired into `server/main.py`)
+
+### 1. GPT-2 Scam Classifier (`server/model.py`)
+- Uses `GPT2Tokenizer.from_pretrained("gpt2-medium")` and `GPT2ForSequenceClassification.from_pretrained("openai-community/gpt2", num_labels=2)`.
+- Loads fine-tuned weights from `scam_detection.pth` (resolved relative to the process working directory, so start `uvicorn` from `server/`).
+- Exposed via `GET /decoder_classifier?text=...`, returning `{"class": "scam"}` (label `1`) or `{"class": "normal"}` (label `0`).
+- Runs on CPU (`map_location="cpu"`) in `eval()` mode with `torch.no_grad()`.
+
+### 2. ScamGuard Investigation Agent (`server/agent.py`)
+- Runs locally through Ollama (`from ollama import chat`) using model `gemma3:1b`.
+- Applies the ScamGuard fraud-investigator prompt to classify risk (`LOW` / `MEDIUM` / `HIGH` / `CRITICAL`), explain manipulation tactics, ask targeted follow-up questions, and provide protective/damage-control guidance (including India cybercrime helpline `1930` / `https://cybercrime.gov.in`).
+- Exposed via `POST /agent_response?text=...&call_id=...`, with per-call conversation state held in memory in `agent_responses` until cleared by `GET /endcall?call_id=...`.
+
+---
+
+## Reference `ScamDetector` Interface (`server/pipeline.py` — unwired)
+
+The repo also includes a pluggable `ScamDetector` ABC and `KeywordBaselineDetector` placeholder in `server/pipeline.py` for the unified streaming pipeline spec. Replace it by subclassing `ScamDetector`:
 
 ## 1. Implement `ScamDetector`
 

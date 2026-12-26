@@ -1,41 +1,52 @@
 # Server Architecture
 
-The backend is a single-service, low-latency Python/FastAPI app designed to process live call audio streams **entirely in memory** with zero disk retention by default.
+The backend (`server/main.py`) is a local Python/FastAPI service that combines live in-memory `faster-whisper` transcription, a local GPT-2 scam classifier, and an Ollama-hosted ScamGuard investigation agent.
 
-## End-to-End Pipeline
+## Active Architecture (`server/main.py`)
 
 ```mermaid
 flowchart LR
-    A["Android Client<br/>(ScamStreamClient)"] -->|"WSS /v1/stream<br/>16 kHz mono pcm_s16le"| B["FastAPI WebSocket<br/>(server/main.py)"]
-    B --> C["In-Memory Session<br/>bytearray Buffer"]
-    C -->|"Sliding window<br/>(window_s, overlap_s)"| D["FasterWhisperEngine<br/>(CTranslate2 + Silero VAD)"]
-    D -->|"Chunk text"| E["TranscriptAggregator<br/>(overlap dedup + rolling cap)"]
-    E -->|"New delta text?"| F["ScamDetector<br/>(custom model / baseline)"]
-    F -->|"risk_score, label, indicators"| G["AlertHysteresis<br/>(consecutive streak check)"]
-    G -->|"JSON score / alert"| A
+    A["Client"] -->|"WS /stt<br/>16 kHz mono pcm_s16le"| B["FastAPI (server/main.py)"]
+    B --> C["StreamingWhisperSession<br/>(server/whisper_stt.py)"]
+    C -->|"4 s window / 1 s overlap<br/>Silero VAD + faster-whisper"| D["Word-overlap dedup<br/>(in-memory rolling text)"]
+    D -->|"JSON transcript delta"| A
+    A -->|"GET /decoder_classifier?text=..."| B
+    B --> E["GPT-2 Classifier<br/>(server/model.py + scam_detection.pth)"]
+    A -->|"POST /agent_response?text=...&call_id=..."| B
+    B --> F["ScamGuard Agent<br/>(server/agent.py via Ollama gemma3:1b)"]
+    A -->|"GET /endcall?call_id=..."| B
 ```
 
 ## Module Responsibilities
 
+### Active modules (wired into `server/main.py`)
 | File | Responsibility |
 | --- | --- |
-| `server/main.py` | FastAPI app factory `create_app(...)`, HTTP endpoints (`/healthz`, `/metrics`), WebSocket session loop (`/v1/stream`), bearer token validation, frame/duration enforcement, and buffer cleanup. |
+| `server/main.py` | FastAPI app exposing `GET /`, `WS /stt`, `GET /decoder_classifier`, `POST /agent_response`, `GET /endcall`, and stub `GET /tts`. Keeps per-call agent conversation history in an in-memory `agent_responses` dict. |
+| `server/whisper_stt.py` | Thread-safe lazy loader for a single shared `faster-whisper` `WhisperModel`, `transcribe_pcm16(...)` (odd-byte PCM alignment, Silero VAD, `condition_on_previous_text=False`), `_deduplicate_overlap(...)`, and `StreamingWhisperSession` (4.0 s window, 1.0 s overlap, 4000-char rolling cap). |
+| `server/model.py` | Loads `GPT2Tokenizer` (`gpt2-medium`), `GPT2ForSequenceClassification` (`openai-community/gpt2`, `num_labels=2`), and `scam_detection.pth` at import time; exposes `tokenization(text)` and `classification(enc)`. |
+| `server/agent.py` | Defines the ScamGuard fraud-investigator system prompt and `agent_response(text)` backed by local Ollama (`gemma3:1b`). |
+
+### Reference / unwired pipeline modules
+These modules remain in `server/` with unit tests (`server/tests/test_pipeline.py`) from the initial streaming scaffold, but are **not** currently imported by `server/main.py`:
+
+| File | Responsibility |
+| --- | --- |
 | `server/config.py` | Immutable `ServerConfig` dataclass loaded from environment variables. |
-| `server/asr.py` | `FasterWhisperEngine` lazily loads one shared `WhisperModel` instance per worker process and transcribes 16-bit LE mono PCM chunks with `vad_filter=True`. |
-| `server/pipeline.py` | `TranscriptAggregator` (tail-to-head word overlap deduplication), `ScamDetector` ABC + `KeywordBaselineDetector` placeholder, and `AlertHysteresis`. |
+| `server/asr.py` | `FasterWhisperEngine` wrapper around `faster-whisper`. |
+| `server/pipeline.py` | `TranscriptAggregator`, `ScamDetector` ABC, `KeywordBaselineDetector` placeholder, and `AlertHysteresis`. |
 
-## Session Lifecycle
+## `/stt` WebSocket Session Lifecycle
 
-1. **Handshake & Auth**: If `SCAM_API_TOKEN` is set, the server verifies `Authorization: Bearer <token>` before accepting the WebSocket; otherwise it closes with code `1008`.
-2. **Start**: Client sends `{ "type": "start", "call_id": "...", ... }`. Server records `call_id` and initializes a fresh `TranscriptAggregator`, `AlertHysteresis`, and empty in-memory `bytearray`.
-3. **Streaming**: Client sends binary `pcm_s16le` frames (16 kHz, mono, 16-bit signed little-endian). Each frame is checked against `MAX_FRAME_BYTES`. Whenever buffered audio reaches `window_size`, a window is sliced and the buffer advances by `step_size = window_size - overlap_size`.
-4. **Inference (off event loop)**: Both `asr.transcribe_pcm16(...)` and `scam_detector.predict(...)` run inside `asyncio.to_thread(...)` so the FastAPI event loop stays responsive to WebSocket pings and other calls.
-5. **Emit**: If `TranscriptAggregator.append(...)` returns a non-empty delta, the detector scores the rolling transcript and sends either `"type": "score"` or `"type": "alert"` JSON back to the client.
-6. **End / Disconnect**: On `{ "type": "end" }`, any remaining buffered PCM is flushed through `process_chunk(...)`. In the `finally` block (including abrupt disconnects), `pcm_buffer.clear()` wipes the audio immediately and decrements `active_calls`.
+1. **Connect**: Server accepts the WebSocket and creates a fresh `StreamingWhisperSession(sample_rate=16000, window_seconds=4.0, overlap_seconds=1.0)`.
+2. **Start (optional)**: Client sends `{ "type": "start", "call_id": "..." }`. Server records `call_id` (defaults to `"unknown"`).
+3. **Streaming**: Client sends binary `pcm_s16le` frames (16 kHz, mono, 16-bit signed little-endian). `session.push_pcm(...)` runs inside `asyncio.to_thread(...)` so the FastAPI event loop stays responsive. Whenever buffered audio reaches `window_bytes`, a window is decoded and the buffer advances by `step_bytes = window_bytes - overlap_bytes`.
+4. **Emit**: For each non-empty deduplicated delta, the server sends `{ "type": "transcript", "call_id": ..., "text": delta, "full_text": session.full_text }`.
+5. **End / Disconnect**: On `{ "type": "end" }`, `session.flush()` transcribes any remaining buffered PCM and emits a final delta if non-empty. In the `finally` block (including abrupt disconnects), `session.clear()` wipes buffered audio from memory.
 
 ## Why Sliding Window + Overlap?
 
 - `faster-whisper` operates on audio segments rather than single samples.
-- A **4.0 s window with 1.0 s overlap** (`step = 3.0 s`) balances end-to-end alert latency (~3–4 s) against word accuracy at chunk boundaries.
-- `TranscriptAggregator` strips duplicated boundary words between consecutive chunks before scoring.
+- A **4.0 s window with 1.0 s overlap** (`step = 3.0 s`) balances end-to-end latency against word accuracy at chunk boundaries.
+- `_deduplicate_overlap(...)` strips duplicated boundary words (up to 20 words, case/punctuation-insensitive) between consecutive windows.
 - `condition_on_previous_text=False` prevents Whisper repetition loops across noisy call audio.

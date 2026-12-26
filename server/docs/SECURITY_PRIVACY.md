@@ -2,6 +2,8 @@
 
 Call audio is highly sensitive data. Treat every layer of the server pipeline as privacy-critical.
 
+> **Implementation status:** The active `server/main.py` keeps streamed `/stt` audio strictly in memory and wipes it on disconnect (`session.clear()`). However, bearer token auth (`SCAM_API_TOKEN`), `MAX_FRAME_BYTES`, `MAX_CALL_SECONDS`, and eviction of `agent_responses` on abrupt disconnect are **not** yet wired into `server/main.py` — enforce TLS, auth, and rate limiting at your reverse proxy before exposing the server beyond localhost.
+
 ## Transport & Authentication
 - **TLS 1.2+ only**: Never expose `ws://` publicly. Android sets `android:usesCleartextTraffic="false"`.
 - **Mandatory auth token**: Always set `SCAM_API_TOKEN` in staging/production (empty disables auth). Prefer **short-lived, per-user or per-session JWTs** issued by your auth backend rather than a single static token embedded in the APK.
