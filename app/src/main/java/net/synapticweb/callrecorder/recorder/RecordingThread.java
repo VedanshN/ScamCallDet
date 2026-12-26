@@ -14,10 +14,11 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
-import android.preference.PreferenceManager;
+import androidx.preference.PreferenceManager;
 import net.synapticweb.callrecorder.CrLog;
 import net.synapticweb.callrecorder.R;
 import net.synapticweb.callrecorder.settings.SettingsFragment;
+import net.synapticweb.callrecorder.stream.PcmRingBuffer;
 
 
 import static android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION;
@@ -28,16 +29,24 @@ abstract class RecordingThread {
     final int bufferSize;
     final AudioRecord audioRecord;
     protected final Recorder recorder;
+    protected final PcmRingBuffer livePcmBuffer;
     protected Context context;
 
-    RecordingThread(Context context, String mode, Recorder recorder) throws RecordingException {
+    RecordingThread(Context context, String mode, Recorder recorder, PcmRingBuffer livePcmBuffer) throws RecordingException {
         this.context = context;
         channels = (mode.equals(Recorder.MONO) ? 1 : 2);
         this.recorder = recorder;
+        this.livePcmBuffer = livePcmBuffer;
         bufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, channels == 1 ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT);
         audioRecord = createAudioRecord();
         audioRecord.startRecording();
+    }
+
+    protected void teePcmChunk(byte[] data, int length) {
+        if (livePcmBuffer != null && length > 0) {
+            livePcmBuffer.write(data, 0, length);
+        }
     }
 
     private AudioRecord createAudioRecord() throws RecordingException {

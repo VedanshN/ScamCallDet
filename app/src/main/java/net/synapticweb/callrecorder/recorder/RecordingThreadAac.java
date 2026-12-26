@@ -14,6 +14,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import net.synapticweb.callrecorder.CrLog;
+import net.synapticweb.callrecorder.stream.PcmRingBuffer;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -31,8 +32,9 @@ class RecordingThreadAac extends RecordingThread implements Runnable {
     private final MediaCodec mediaCodec;
     private File outputFile;
 
-    RecordingThreadAac(Context context, File audioFile, String format, String mode, Recorder recorder) throws RecordingException {
-        super(context, mode, recorder); //trows exception dacă nu poate inițializa AudioRecord
+    RecordingThreadAac(Context context, File audioFile, String format, String mode, Recorder recorder,
+                       PcmRingBuffer livePcmBuffer) throws RecordingException {
+        super(context, mode, recorder, livePcmBuffer); //trows exception dacă nu poate inițializa AudioRecord
         outputFile = audioFile;
         switch (format) {
             case Recorder.AAC_HIGH_FORMAT: bitRate = 128000;
@@ -51,14 +53,12 @@ class RecordingThreadAac extends RecordingThread implements Runnable {
     @Override
     public void run() {
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
-        ByteBuffer[] codecInputBuffers = mediaCodec.getInputBuffers();
-        ByteBuffer[] codecOutputBuffers = mediaCodec.getOutputBuffers();
 
         try (FileOutputStream outputStream = new FileOutputStream(outputFile)){
             while (!Thread.interrupted()) {
-                boolean success = handleCodecInput(audioRecord, mediaCodec, codecInputBuffers, Thread.currentThread().isAlive());
+                boolean success = handleCodecInput(audioRecord, mediaCodec, Thread.currentThread().isAlive());
                 if(success)
-                    handleCodecOutput(mediaCodec, codecOutputBuffers, bufferInfo, outputStream);
+                    handleCodecOutput(mediaCodec, bufferInfo, outputStream);
                 else
                     throw new RecordingException("Recorder failed. Aborting...");
             }
@@ -107,53 +107,56 @@ class RecordingThreadAac extends RecordingThread implements Runnable {
 
 
     private boolean handleCodecInput(AudioRecord audioRecord,
-                                     MediaCodec mediaCodec, ByteBuffer[] codecInputBuffers,
+                                     MediaCodec mediaCodec,
                                      boolean running) {
         byte[] audioRecordData = new byte[bufferSize];
         int length = audioRecord.read(audioRecordData, 0, audioRecordData.length);
 
         if (length < 0)  //ERROR_INVALID_OPERATION, ERROR_BAD_VALUE, ERROR_DEAD_OBJECT și ERROR,
-            //toate sunt < 0. Ar trebui poate length != bufferSize?
+            //toate sunt < 0.
            return false;
+
+        // Non-blocking tee to live scam detection streamer before encoding.
+        teePcmChunk(audioRecordData, length);
 
         int codecInputBufferIndex = mediaCodec.dequeueInputBuffer(10 * 1000);
 
         if (codecInputBufferIndex >= 0) {
-            ByteBuffer codecBuffer = codecInputBuffers[codecInputBufferIndex];
-            codecBuffer.clear();
-            codecBuffer.put(audioRecordData);
-            mediaCodec.queueInputBuffer(codecInputBufferIndex, 0, length, 0, running ? 0 : MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            ByteBuffer codecBuffer = mediaCodec.getInputBuffer(codecInputBufferIndex);
+            if (codecBuffer != null) {
+                codecBuffer.clear();
+                codecBuffer.put(audioRecordData, 0, length);
+                mediaCodec.queueInputBuffer(codecInputBufferIndex, 0, length, 0, running ? 0 : MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            }
         }
         return true;
     }
 
     private void handleCodecOutput(MediaCodec mediaCodec,
-                                   ByteBuffer[] codecOutputBuffers,
                                    MediaCodec.BufferInfo bufferInfo,
                                    OutputStream outputStream) throws IOException
              {
         int codecOutputBufferIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, 0);
 
-        while (codecOutputBufferIndex != MediaCodec.INFO_TRY_AGAIN_LATER) { //de văzut dacă e nevoie de asta.
+        while (codecOutputBufferIndex != MediaCodec.INFO_TRY_AGAIN_LATER) {
             if (codecOutputBufferIndex >= 0) {
-                ByteBuffer encoderOutputBuffer = codecOutputBuffers[codecOutputBufferIndex]; //de schimbat în fcție de versiune
+                ByteBuffer encoderOutputBuffer = mediaCodec.getOutputBuffer(codecOutputBufferIndex);
+                if (encoderOutputBuffer != null) {
+                    encoderOutputBuffer.position(bufferInfo.offset);
+                    encoderOutputBuffer.limit(bufferInfo.offset + bufferInfo.size);
 
-                encoderOutputBuffer.position(bufferInfo.offset);
-                encoderOutputBuffer.limit(bufferInfo.offset + bufferInfo.size);
+                    if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != MediaCodec.BUFFER_FLAG_CODEC_CONFIG) {
+                        byte[] header = createAdtsHeader(bufferInfo.size - bufferInfo.offset);
+                        outputStream.write(header);
+                        byte[] data = new byte[encoderOutputBuffer.remaining()];
+                        encoderOutputBuffer.get(data);
+                        outputStream.write(data);
+                    }
 
-                if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != MediaCodec.BUFFER_FLAG_CODEC_CONFIG) {
-                    byte[] header = createAdtsHeader(bufferInfo.size - bufferInfo.offset);
-                    outputStream.write(header);
-                    byte[] data = new byte[encoderOutputBuffer.remaining()];
-                    encoderOutputBuffer.get(data);
-                    outputStream.write(data);
+                    encoderOutputBuffer.clear();
                 }
 
-                encoderOutputBuffer.clear();
-
                 mediaCodec.releaseOutputBuffer(codecOutputBufferIndex, false);
-            } else if (codecOutputBufferIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
-                codecOutputBuffers = mediaCodec.getOutputBuffers();
             }
             codecOutputBufferIndex = mediaCodec.dequeueOutputBuffer(bufferInfo, 0);
         }

@@ -10,10 +10,12 @@ package net.synapticweb.callrecorder.recorder;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.preference.PreferenceManager;
+import androidx.preference.PreferenceManager;
 import net.synapticweb.callrecorder.CrApp;
 import net.synapticweb.callrecorder.CrLog;
 import net.synapticweb.callrecorder.settings.SettingsFragment;
+import net.synapticweb.callrecorder.stream.PcmRingBuffer;
+import net.synapticweb.callrecorder.stream.ScamStreamClient;
 
 import org.acra.ACRA;
 
@@ -43,6 +45,10 @@ public class Recorder {
     private static final String ACRA_FORMAT = "format";
     private static final String ACRA_MODE = "mode";
     private static final String ACRA_SAVE_PATH = "save_path";
+    private static final int LIVE_PCM_BUFFER_BYTES = 44100 * 2 * 2 * 2; // ~2 s stereo 16-bit PCM
+
+    private PcmRingBuffer livePcmBuffer;
+    private ScamStreamClient streamClient;
 
      Recorder(Context context) {
          this.context = context;
@@ -60,6 +66,10 @@ public class Recorder {
     }
 
     void startRecording(String phoneNumber) throws RecordingException {
+        startRecording(phoneNumber, false, null);
+    }
+
+    void startRecording(String phoneNumber, boolean incoming, ScamStreamClient.Listener streamListener) throws RecordingException {
         if(phoneNumber == null)
             phoneNumber = "";
 
@@ -92,10 +102,31 @@ public class Recorder {
         catch (IllegalStateException exc) {
         }
 
+        boolean liveDetectionEnabled = settings.getBoolean(SettingsFragment.LIVE_SCAM_DETECTION, false);
+        String serverUrl = settings.getString(SettingsFragment.SCAM_SERVER_URL, "");
+        String authToken = settings.getString(SettingsFragment.SCAM_SERVER_TOKEN, "");
+        int channels = mode.equals(MONO) ? 1 : 2;
+
+        if (liveDetectionEnabled && serverUrl != null && !serverUrl.trim().isEmpty()) {
+            livePcmBuffer = new PcmRingBuffer(LIVE_PCM_BUFFER_BYTES);
+            streamClient = new ScamStreamClient(
+                    serverUrl.trim(),
+                    authToken,
+                    livePcmBuffer,
+                    RecordingThread.SAMPLE_RATE,
+                    channels,
+                    incoming,
+                    streamListener);
+            streamClient.start();
+        } else {
+            livePcmBuffer = null;
+            streamClient = null;
+        }
+
         if(format.equals(WAV_FORMAT))
-            recordingThread = new Thread(new RecordingThreadWav(context, mode, this));
+            recordingThread = new Thread(new RecordingThreadWav(context, mode, this, livePcmBuffer));
         else
-            recordingThread = new Thread(new RecordingThreadAac(context, audioFile, format, mode, this));
+            recordingThread = new Thread(new RecordingThreadAac(context, audioFile, format, mode, this, livePcmBuffer));
 
         recordingThread.start();
         startingTime = System.currentTimeMillis();
@@ -104,7 +135,7 @@ public class Recorder {
     void stopRecording() {
         if(recordingThread != null) {
             CrLog.log(CrLog.DEBUG, "Recording session ended.");
-                recordingThread.interrupt();
+            recordingThread.interrupt();
             recordingThread = null;
             if(format.equals(WAV_FORMAT)) {
                 //în cazul în care a apărut o eroare în RecordingThreadWav și fișierul temporar nu există, această
@@ -112,6 +143,18 @@ public class Recorder {
                 Thread copyPcmToWav = new Thread(new RecordingThreadWav.CopyPcmToWav(context, audioFile, mode, this));
                 copyPcmToWav.start();
             }
+        }
+        stopLiveStream();
+    }
+
+    void stopLiveStream() {
+        if (streamClient != null) {
+            streamClient.stop();
+            streamClient = null;
+        }
+        if (livePcmBuffer != null) {
+            livePcmBuffer.clear();
+            livePcmBuffer = null;
         }
     }
 

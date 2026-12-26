@@ -12,6 +12,7 @@ import android.content.Context;
 
 import net.synapticweb.callrecorder.CrApp;
 import net.synapticweb.callrecorder.CrLog;
+import net.synapticweb.callrecorder.stream.PcmRingBuffer;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -33,8 +34,8 @@ class RecordingThreadWav extends RecordingThread implements Runnable {
     private static final String TMP_FILE_NAME = "recordingtmp.raw";
     private File tmpFile;
 
-    RecordingThreadWav(Context context, String mode, Recorder recorder) throws RecordingException {
-        super(context, mode, recorder); //throws exception
+    RecordingThreadWav(Context context, String mode, Recorder recorder, PcmRingBuffer livePcmBuffer) throws RecordingException {
+        super(context, mode, recorder, livePcmBuffer); //throws exception
         tmpFile = new File(context.getFilesDir(), TMP_FILE_NAME);
     }
 
@@ -46,10 +47,13 @@ class RecordingThreadWav extends RecordingThread implements Runnable {
                 byte[] data = new byte[bufferSize];
                 int length = audioRecord.read(data, 0, bufferSize);
                 if (length < 0)  //ERROR_INVALID_OPERATION, ERROR_BAD_VALUE, ERROR_DEAD_OBJECT și ERROR,
-                    //toate sunt < 0. Ar trebui poate length != bufferSize?
+                    //toate sunt < 0.
                     throw new RecordingException("Recorder failed. Aborting...");
 
-                outputStream.write(data);
+                // Non-blocking tee to live scam detection streamer before writing temp PCM.
+                teePcmChunk(data, length);
+
+                outputStream.write(data, 0, length);
             }
         }
         catch (RecordingException | IOException e) {
@@ -91,8 +95,9 @@ class RecordingThreadWav extends RecordingThread implements Runnable {
                 totalDataLen = totalAudioLen + HEADER_REMAINING;
                 writeWaveFileHeader(wavOutput, totalAudioLen, totalDataLen, byteRate);
 
-                while (tmpInput.read(buffer) != -1) {
-                    wavOutput.write(buffer);
+                int read;
+                while ((read = tmpInput.read(buffer)) != -1) {
+                    wavOutput.write(buffer, 0, read);
                 }
 
             } catch (IOException e) {

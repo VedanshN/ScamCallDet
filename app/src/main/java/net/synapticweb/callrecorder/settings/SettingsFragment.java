@@ -39,6 +39,9 @@ public class SettingsFragment extends PreferenceFragmentCompat {
     public static final String MODE = "mode";
     public static final String ENABLED = "enabled";
     public static final String SOURCE = "source";
+    public static final String LIVE_SCAM_DETECTION = "live_scam_detection";
+    public static final String SCAM_SERVER_URL = "scam_server_url";
+    public static final String SCAM_SERVER_TOKEN = "scam_server_token";
     private BaseActivity parentActivity;
     private SharedPreferences preferences;
     private Context context;

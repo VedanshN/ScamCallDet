@@ -1,0 +1,52 @@
+services:
+  scamdet-cpu:
+    profiles: ["cpu"]
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    container_name: scamdet-server-cpu
+    restart: unless-stopped
+    ports:
+      - "${SERVER_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-base.en}
+      WHISPER_DEVICE: cpu
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-en}
+      SCAM_API_TOKEN: ${SCAM_API_TOKEN:-}
+    volumes:
+      - whisper-models:/models
+
+  scamdet-gpu:
+    profiles: ["gpu"]
+    build:
+      context: ..
+      dockerfile: server/Dockerfile.gpu
+    container_name: scamdet-server-gpu
+    restart: unless-stopped
+    ports:
+      - "${SERVER_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-small.en}
+      WHISPER_DEVICE: cuda
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-float16}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-en}
+      SCAM_API_TOKEN: ${SCAM_API_TOKEN:-}
+    volumes:
+      - whisper-models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  whisper-models:

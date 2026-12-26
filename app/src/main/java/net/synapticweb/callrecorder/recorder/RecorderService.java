@@ -22,7 +22,7 @@ import android.graphics.Color;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.IBinder;
-import android.preference.PreferenceManager;
+import androidx.preference.PreferenceManager;
 
 import androidx.annotation.RequiresApi;
 import androidx.core.app.NotificationCompat;
@@ -36,6 +36,9 @@ import net.synapticweb.callrecorder.data.Contact;
 import net.synapticweb.callrecorder.data.Recording;
 import net.synapticweb.callrecorder.data.Repository;
 import net.synapticweb.callrecorder.settings.SettingsFragment;
+import net.synapticweb.callrecorder.stream.AlertPolicy;
+import net.synapticweb.callrecorder.stream.ScamEvent;
+import net.synapticweb.callrecorder.stream.ScamStreamClient;
 import org.acra.ACRA;
 import javax.inject.Inject;
 
@@ -56,12 +59,16 @@ public class RecorderService extends Service {
     Repository repository;
 
     public static final int NOTIFICATION_ID = 1;
+    public static final int SCAM_ALERT_NOTIFICATION_ID = 2;
     private static final String CHANNEL_ID = "call_recorder_channel";
+    private static final String ALERT_CHANNEL_ID = "scam_alert_channel";
     public static final int RECORD_AUTOMMATICALLY = 1;
     public static final int RECORD_ERROR = 4;
     public static final int RECORD_SUCCESS = 5;
     static final String ACTION_STOP_SPEAKER = "net.synapticweb.callrecorder.STOP_SPEAKER";
     static final String ACTION_START_SPEAKER = "net.synapticweb.callrecorder.START_SPEAKER";
+
+    private final AlertPolicy alertPolicy = new AlertPolicy(0.7, 2, 15000L);
 
     static final String ACRA_PHONE_NUMBER = "phone_number";
     static final String ACRA_INCOMING = "incoming";
@@ -102,11 +109,58 @@ public class RecorderService extends Service {
         mChannel.setShowBadge(false);
         mChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(mChannel);
+
+        NotificationChannel alertChannel = new NotificationChannel(
+                ALERT_CHANNEL_ID,
+                "Scam call alerts",
+                NotificationManager.IMPORTANCE_HIGH);
+        alertChannel.setDescription("High-priority live scam detection warnings");
+        alertChannel.enableVibration(true);
+        alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        nm.createNotificationChannel(alertChannel);
+    }
+
+    private int getImmutablePendingIntentFlag() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
+    }
+
+    private void showScamAlertNotification(ScamEvent event) {
+        if (nm == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            createChannel();
+        }
+        Intent goToActivity = new Intent(getApplicationContext(), ContactsListActivityMain.class);
+        PendingIntent tapPi = PendingIntent.getActivity(
+                getApplicationContext(), 10, goToActivity, getImmutablePendingIntentFlag());
+
+        int pct = (int) Math.round(Math.max(0.0, Math.min(1.0, event.getRiskScore())) * 100.0);
+        String body = "Risk " + pct + "% (" + event.getLabel() + ")";
+        if (!event.getIndicators().isEmpty()) {
+            body += ": " + String.join(", ", event.getIndicators());
+        }
+
+        Notification notification = new NotificationCompat.Builder(getApplicationContext(), ALERT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.notification_icon_error)
+                .setColor(Color.RED)
+                .setColorized(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setContentTitle("Potential scam call detected")
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setContentIntent(tapPi)
+                .setAutoCancel(true)
+                .build();
+
+        nm.notify(SCAM_ALERT_NOTIFICATION_ID, notification);
     }
 
     public Notification buildNotification(int typeOfNotification, int message) {
         Intent goToActivity = new Intent(getApplicationContext(), ContactsListActivityMain.class);
-        PendingIntent tapNotificationPi = PendingIntent.getActivity(getApplicationContext(), 0, goToActivity, 0);
+        PendingIntent tapNotificationPi = PendingIntent.getActivity(
+                getApplicationContext(), 0, goToActivity, getImmutablePendingIntentFlag());
         Intent sendBroadcast = new Intent(getApplicationContext(), ControlRecordingReceiver.class);
         Resources res = getApplicationContext().getResources();
 
@@ -124,13 +178,15 @@ public class RecorderService extends Service {
             case RECORD_AUTOMMATICALLY:
                 if (audioManager.isSpeakerphoneOn() || speakerOn) {
                     sendBroadcast.setAction(ACTION_STOP_SPEAKER);
-                    PendingIntent stopSpeakerPi = PendingIntent.getBroadcast(CrApp.getInstance(), 0, sendBroadcast, 0);
+                    PendingIntent stopSpeakerPi = PendingIntent.getBroadcast(
+                            CrApp.getInstance(), 0, sendBroadcast, getImmutablePendingIntentFlag());
                     builder.addAction(new NotificationCompat.Action.Builder(R.drawable.speaker_phone_off,
                             res.getString(R.string.stop_speaker), stopSpeakerPi).build())
                             .setContentText(res.getString(R.string.recording_speaker_on));
                 } else {
                     sendBroadcast.setAction(ACTION_START_SPEAKER);
-                    PendingIntent startSpeakerPi = PendingIntent.getBroadcast(getApplicationContext(), 0, sendBroadcast, 0);
+                    PendingIntent startSpeakerPi = PendingIntent.getBroadcast(
+                            getApplicationContext(), 0, sendBroadcast, getImmutablePendingIntentFlag());
                     builder.addAction(new NotificationCompat.Action.Builder(R.drawable.speaker_phone_on,
                             res.getString(R.string.start_speaker), startSpeakerPi).build())
                             .setContentText(res.getString(R.string.recording_speaker_off));
@@ -204,7 +260,20 @@ public class RecorderService extends Service {
 
         try {
             CrLog.log(CrLog.DEBUG, "Recorder started in onStartCommand()");
-            recorder.startRecording(receivedNumPhone);
+            alertPolicy.reset();
+            recorder.startRecording(receivedNumPhone, Boolean.TRUE.equals(incoming), new ScamStreamClient.Listener() {
+                @Override
+                public void onEvent(ScamEvent event) {
+                    if (alertPolicy.shouldAlert(event, System.currentTimeMillis())) {
+                        showScamAlertNotification(event);
+                    }
+                }
+
+                @Override
+                public void onConnectionStateChanged(boolean connected, String reason) {
+                    CrLog.log(CrLog.DEBUG, "Live scam stream state: connected=" + connected + " reason=" + reason);
+                }
+            });
             if (settings.getBoolean(SettingsFragment.SPEAKER_USE, false))
                 putSpeakerOn();
             startForeground(NOTIFICATION_ID, buildNotification(RECORD_AUTOMMATICALLY, 0));
@@ -263,6 +332,7 @@ public class RecorderService extends Service {
 
         putSpeakerOff();
         if(!recorder.isRunning() || recorder.hasError()) {
+            recorder.stopLiveStream();
             onDestroyCleanUp();
             return;
         }
